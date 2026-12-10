@@ -16,8 +16,12 @@ export const CUSTOMER_APK_URL = typeof window !== 'undefined' && window.location
 // Configurable iOS App Store URL (empty until official App Store listing is published)
 export const IOS_APP_STORE_URL = '';
 
-// Configurable Login URL (empty until official login portal / web app is configured)
-export const LOGIN_URL: string = '';
+/**
+ * Public website Login entry path. Header Login buttons navigate here.
+ * /login redirects to the Management App main /login when
+ * VITE_MANAGEMENT_APP_URL is configured (see src/config/managementApp.ts).
+ */
+export const LOGIN_URL: string = '/login';
 
 // Shared official TellerBud social media URLs
 export const FACEBOOK_URL: string = 'https://www.facebook.com/people/TellerBud/61594714333267/';
@@ -27,37 +31,6 @@ export const X_URL: string = 'https://x.com/TellerBud_ZM';
 
 // Shared official TellerBud logo asset path
 export const TELLERBUD_LOGO_URL = '/assets/TellerBud%20App%20Logo%20-%20Mix.png';
-
-// Configurable Zambian cities for Business Owner sign-up
-export const ZAMBIAN_CITIES = [
-  'Lusaka',
-  'Kitwe',
-  'Ndola',
-  'Livingstone',
-  'Kabwe',
-  'Chipata',
-  'Solwezi',
-  'Chingola',
-  'Mufulira',
-  'Luanshya',
-  'Kasama',
-  'Mongu',
-] as const;
-
-export const MOBILE_MONEY_PROVIDERS = [
-  'Airtel',
-  'MTN',
-  'Zamtel',
-  'FNB',
-  'Zanaco',
-  'INDO',
-] as const;
-
-// Configurable Business Owner sign up submission API endpoint
-export const BUSINESS_SIGNUP_API_ENDPOINT = '';
-
-// Development fallback simulation flag (false by default so no fake success is shown)
-export const DEV_SIMULATE_BACKEND_SUCCESS = false;
 
 // Maintained for backward-compatibility
 export const CUSTOMER_APP_DOWNLOAD_URL = CUSTOMER_APK_PATH;
