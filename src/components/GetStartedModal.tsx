@@ -18,16 +18,43 @@ import {
   Minus
 } from 'lucide-react';
 import QRCode from 'qrcode';
+import { httpsCallable } from 'firebase/functions';
 import { PageId } from '../types';
+import { firebaseFunctions } from '../firebase';
 import {
   CUSTOMER_APK_PATH,
   getCustomerApkUrl,
   IOS_APP_STORE_URL,
-  ZAMBIAN_CITIES,
-  MOBILE_MONEY_PROVIDERS,
-  BUSINESS_SIGNUP_API_ENDPOINT,
-  DEV_SIMULATE_BACKEND_SUCCESS
 } from '../config/site';
+import {
+  BusinessOnboardingSubmitError,
+  normalizeZambianPhoneForSubmit,
+  submitBusinessOnboardingApplication,
+  type BusinessOnboardingSubmitReceipt,
+} from '../services/businessOnboardingSubmitService';
+
+interface PublicOperatingCity {
+  cityId: string;
+  cityName: string;
+  province: string;
+}
+
+interface PublicOperatingCitiesResponse {
+  cities: PublicOperatingCity[];
+}
+
+interface PublicOnboardingProvider {
+  providerId: string;
+  label: string;
+}
+
+interface PublicOnboardingProvidersResponse {
+  providers: PublicOnboardingProvider[];
+}
+
+type CatalogLoadState = 'idle' | 'loading' | 'ready' | 'empty' | 'error';
+type CitiesLoadState = CatalogLoadState;
+type ProvidersLoadState = CatalogLoadState;
 
 interface ModalProps {
   isOpen: boolean;
@@ -61,12 +88,31 @@ export default function GetStartedModal({ isOpen, onClose }: ModalProps) {
   const [businessName, setBusinessName] = useState('');
   const [email, setEmail] = useState('');
   const [phone, setPhone] = useState('');
-  const [selectedCities, setSelectedCities] = useState<string[]>([]);
-  // City-specific addresses: map from city name to its address
+  /** Selected operating cities keyed by cityId (UI key). */
+  const [selectedCityIds, setSelectedCityIds] = useState<string[]>([]);
+  /** Addresses keyed by cityId. */
   const [cityAddresses, setCityAddresses] = useState<Record<string, string>>({});
   const [numberOfAgents, setNumberOfAgents] = useState<string>('1');
-  const [selectedProviders, setSelectedProviders] = useState<string[]>([]);
+  /** Selected providers keyed by providerId (UI key). */
+  const [selectedProviderIds, setSelectedProviderIds] = useState<string[]>([]);
   const [message, setMessage] = useState('');
+
+  // Public operating cities from listPublicOperatingCities (us-central1)
+  const [operatingCitiesList, setOperatingCitiesList] = useState<PublicOperatingCity[]>([]);
+  const [cityNameById, setCityNameById] = useState<Record<string, string>>({});
+  const [citiesLoadState, setCitiesLoadState] = useState<CitiesLoadState>('idle');
+  const [citiesLoadError, setCitiesLoadError] = useState<string | null>(null);
+
+  // Public providers from listPublicOnboardingProviders (us-central1)
+  const [onboardingProvidersList, setOnboardingProvidersList] = useState<
+    PublicOnboardingProvider[]
+  >([]);
+  const [providerLabelById, setProviderLabelById] = useState<Record<string, string>>(
+    {}
+  );
+  const [providersLoadState, setProvidersLoadState] =
+    useState<ProvidersLoadState>('idle');
+  const [providersLoadError, setProvidersLoadError] = useState<string | null>(null);
 
   // City Search & Multi-Select Dropdown State
   const [isCityDropdownOpen, setIsCityDropdownOpen] = useState(false);
@@ -77,7 +123,10 @@ export default function GetStartedModal({ isOpen, onClose }: ModalProps) {
   const [formErrors, setFormErrors] = useState<FormErrors>({});
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const [needsUncertainAck, setNeedsUncertainAck] = useState(false);
   const [isSubmitted, setIsSubmitted] = useState(false);
+  const [submissionReceipt, setSubmissionReceipt] =
+    useState<BusinessOnboardingSubmitReceipt | null>(null);
 
   // Helper to detect device accurately
   const getDevice = (): DeviceType => {
@@ -138,8 +187,10 @@ export default function GetStartedModal({ isOpen, onClose }: ModalProps) {
       setView('selection');
       setDownloadStarted(false);
       setSubmitError(null);
+      setNeedsUncertainAck(false);
       setIsSubmitted(false);
       setIsSubmitting(false);
+      setSubmissionReceipt(null);
 
       const originalOverflow = document.body.style.overflow;
       document.body.style.overflow = 'hidden';
@@ -154,22 +205,134 @@ export default function GetStartedModal({ isOpen, onClose }: ModalProps) {
         setBusinessName('');
         setEmail('');
         setPhone('');
-        setSelectedCities([]);
+        setSelectedCityIds([]);
         setCityAddresses({});
         setNumberOfAgents('1');
-        setSelectedProviders([]);
+        setSelectedProviderIds([]);
         setMessage('');
         setFormErrors({});
         setSubmitError(null);
+        setNeedsUncertainAck(false);
         setIsSubmitted(false);
         setIsSubmitting(false);
+        setSubmissionReceipt(null);
         setIsCityDropdownOpen(false);
         setCitySearchQuery('');
+        setOperatingCitiesList([]);
+        setCityNameById({});
+        setCitiesLoadState('idle');
+        setCitiesLoadError(null);
+        setOnboardingProvidersList([]);
+        setProviderLabelById({});
+        setProvidersLoadState('idle');
+        setProvidersLoadError(null);
         setView('selection');
       }, 150);
       return () => clearTimeout(timer);
     }
   }, [isOpen]);
+
+  const loadOperatingCities = useCallback(async () => {
+    setCitiesLoadState('loading');
+    setCitiesLoadError(null);
+    setIsCityDropdownOpen(false);
+
+    try {
+      const listPublicOperatingCities = httpsCallable<
+        undefined,
+        PublicOperatingCitiesResponse
+      >(firebaseFunctions, 'listPublicOperatingCities');
+
+      const { data } = await listPublicOperatingCities();
+      const cities = Array.isArray(data?.cities) ? data.cities : [];
+
+      setOperatingCitiesList(cities);
+      setCityNameById((prev) => {
+        const next = { ...prev };
+        for (const city of cities) {
+          next[city.cityId] = city.cityName;
+        }
+        return next;
+      });
+
+      const activeIds = new Set(cities.map((city) => city.cityId));
+      setCityAddresses((prev) => {
+        const next: Record<string, string> = {};
+        for (const [cityId, address] of Object.entries(prev)) {
+          if (activeIds.has(cityId)) {
+            next[cityId] = address;
+          }
+        }
+        return next;
+      });
+
+      setFormErrors((prev) => {
+        if (!prev.cityAddresses) return prev;
+        const nextCityErrors: Record<string, string> = {};
+        for (const [cityId, message] of Object.entries(prev.cityAddresses)) {
+          if (activeIds.has(cityId)) {
+            nextCityErrors[cityId] = message;
+          }
+        }
+        return {
+          ...prev,
+          cityAddresses:
+            Object.keys(nextCityErrors).length > 0 ? nextCityErrors : undefined,
+        };
+      });
+
+      setCitiesLoadState(cities.length === 0 ? 'empty' : 'ready');
+    } catch (err: unknown) {
+      console.error('[TellerBud] Failed to load operating cities:', err);
+      setOperatingCitiesList([]);
+      setCitiesLoadState('error');
+      setCitiesLoadError(
+        'We couldn’t load operating cities. Please try again.'
+      );
+    }
+  }, []);
+
+  const loadOnboardingProviders = useCallback(async () => {
+    setProvidersLoadState('loading');
+    setProvidersLoadError(null);
+
+    try {
+      const listPublicOnboardingProviders = httpsCallable<
+        undefined,
+        PublicOnboardingProvidersResponse
+      >(firebaseFunctions, 'listPublicOnboardingProviders');
+
+      const { data } = await listPublicOnboardingProviders();
+      const providers = Array.isArray(data?.providers) ? data.providers : [];
+
+      setOnboardingProvidersList(providers);
+      setProviderLabelById((prev) => {
+        const next = { ...prev };
+        for (const provider of providers) {
+          next[provider.providerId] = provider.label;
+        }
+        return next;
+      });
+
+      // Keep still-active selections; inactive ids remain until the applicant updates them.
+      setProvidersLoadState(providers.length === 0 ? 'empty' : 'ready');
+    } catch (err: unknown) {
+      console.error('[TellerBud] Failed to load onboarding providers:', err);
+      setOnboardingProvidersList([]);
+      setProvidersLoadState('error');
+      setProvidersLoadError(
+        'We couldn’t load mobile money providers. Please try again.'
+      );
+    }
+  }, []);
+
+  // Load public catalogs whenever the Get Started modal opens
+  useEffect(() => {
+    if (isOpen) {
+      void loadOperatingCities();
+      void loadOnboardingProviders();
+    }
+  }, [isOpen, loadOperatingCities, loadOnboardingProviders]);
 
   // Handle escape key
   useEffect(() => {
@@ -226,45 +389,89 @@ export default function GetStartedModal({ isOpen, onClose }: ModalProps) {
     setView('business');
   };
 
+  const activeCityIds = new Set(operatingCitiesList.map((city) => city.cityId));
+  const inactiveSelectedCityIds = selectedCityIds.filter(
+    (cityId) => !activeCityIds.has(cityId)
+  );
+  const activeSelectedCityIds = selectedCityIds.filter((cityId) =>
+    activeCityIds.has(cityId)
+  );
+  const citiesAvailableForSelection =
+    citiesLoadState === 'ready' && operatingCitiesList.length > 0;
+  const canSubmitWithCities =
+    citiesAvailableForSelection && inactiveSelectedCityIds.length === 0;
+
+  const activeProviderIds = new Set(
+    onboardingProvidersList.map((provider) => provider.providerId)
+  );
+  const inactiveSelectedProviderIds = selectedProviderIds.filter(
+    (providerId) => !activeProviderIds.has(providerId)
+  );
+  const activeSelectedProviderIds = selectedProviderIds.filter((providerId) =>
+    activeProviderIds.has(providerId)
+  );
+  const providersAvailableForSelection =
+    providersLoadState === 'ready' && onboardingProvidersList.length > 0;
+  const canSubmitWithProviders =
+    providersAvailableForSelection &&
+    inactiveSelectedProviderIds.length === 0 &&
+    activeSelectedProviderIds.length > 0;
+  const canSubmitApplication = canSubmitWithCities && canSubmitWithProviders;
+
+  const getCityDisplayName = (cityId: string): string =>
+    cityNameById[cityId] ||
+    operatingCitiesList.find((city) => city.cityId === cityId)?.cityName ||
+    cityId;
+
+  const getProviderLabel = (providerId: string): string =>
+    providerLabelById[providerId] ||
+    onboardingProvidersList.find((provider) => provider.providerId === providerId)
+      ?.label ||
+    providerId;
+
   // Safe city removal to avoid accidental data loss
-  const handleRemoveCitySafely = (city: string): boolean => {
-    const currentAddress = (cityAddresses[city] || '').trim();
+  const handleRemoveCitySafely = (cityId: string): boolean => {
+    const cityLabel = getCityDisplayName(cityId);
+    const currentAddress = (cityAddresses[cityId] || '').trim();
     if (currentAddress.length > 0) {
       const confirmRemove = window.confirm(
-        `Remove "${city}"? The address entered for ${city} will also be removed.`
+        `Remove "${cityLabel}"? The address entered for ${cityLabel} will also be removed.`
       );
       if (!confirmRemove) {
         return false;
       }
     }
 
-    // Remove city
-    setSelectedCities((prev) => {
-      const next = prev.filter((c) => c !== city);
+    setSelectedCityIds((prev) => {
+      const next = prev.filter((id) => id !== cityId);
       if (next.length === 0) {
         setFormErrors((curr) => ({
           ...curr,
-          cities: 'Please select at least one operating city.'
+          cities: 'Please select at least one operating city.',
         }));
+      } else if (
+        next.every((id) => activeCityIds.has(id)) &&
+        formErrors.cities
+      ) {
+        setFormErrors((curr) => ({ ...curr, cities: undefined }));
       }
       return next;
     });
 
-    // Remove city address
     setCityAddresses((prev) => {
       const next = { ...prev };
-      delete next[city];
+      delete next[cityId];
       return next;
     });
 
-    // Clear validation error for this city if any
-    if (formErrors.cityAddresses?.[city]) {
+    if (formErrors.cityAddresses?.[cityId]) {
       setFormErrors((prev) => {
         const nextCityErrors = { ...prev.cityAddresses };
-        delete nextCityErrors[city];
+        delete nextCityErrors[cityId];
         return {
           ...prev,
-          cityAddresses: Object.keys(nextCityErrors).length > 0 ? nextCityErrors : undefined
+          cityAddresses:
+            Object.keys(nextCityErrors).length > 0 ? nextCityErrors : undefined,
         };
       });
     }
@@ -272,44 +479,32 @@ export default function GetStartedModal({ isOpen, onClose }: ModalProps) {
     return true;
   };
 
-  // Toggle city in multi-select
-  const toggleCity = (city: string) => {
-    if (selectedCities.includes(city)) {
-      handleRemoveCitySafely(city);
+  const toggleCity = (cityId: string) => {
+    if (!activeCityIds.has(cityId)) {
+      return;
+    }
+    if (selectedCityIds.includes(cityId)) {
+      handleRemoveCitySafely(cityId);
     } else {
-      setSelectedCities((prev) => [...prev, city]);
+      setSelectedCityIds((prev) => [...prev, cityId]);
       if (formErrors.cities) {
         setFormErrors((curr) => ({ ...curr, cities: undefined }));
       }
     }
   };
 
-  // Remove city chip
-  const removeCity = (cityToRemove: string) => {
-    handleRemoveCitySafely(cityToRemove);
+  const removeCity = (cityId: string) => {
+    handleRemoveCitySafely(cityId);
   };
 
-  // Add custom unlisted city
-  const addCustomCity = () => {
-    const trimmed = citySearchQuery.trim();
-    if (!trimmed) return;
-    if (!selectedCities.includes(trimmed)) {
-      setSelectedCities((prev) => [...prev, trimmed]);
-      if (formErrors.cities) {
-        setFormErrors((curr) => ({ ...curr, cities: undefined }));
-      }
-    }
-    setCitySearchQuery('');
-  };
-
-  // Filter cities by search term
-  const filteredCities = ZAMBIAN_CITIES.filter((city) =>
-    city.toLowerCase().includes(citySearchQuery.toLowerCase().trim())
-  );
-
-  const isExactMatch = ZAMBIAN_CITIES.some(
-    (c) => c.toLowerCase() === citySearchQuery.trim().toLowerCase()
-  );
+  const searchTerm = citySearchQuery.toLowerCase().trim();
+  const filteredCities = operatingCitiesList.filter((city) => {
+    if (!searchTerm) return true;
+    return (
+      city.cityName.toLowerCase().includes(searchTerm) ||
+      city.province.toLowerCase().includes(searchTerm)
+    );
+  });
 
   // Number of Agents increment / decrement controls
   const handleDecrementAgents = () => {
@@ -341,17 +536,37 @@ export default function GetStartedModal({ isOpen, onClose }: ModalProps) {
     }
   };
 
-  // Toggle mobile money provider multi-select
-  const toggleProvider = (provider: string) => {
-    setSelectedProviders((prev) => {
-      const next = prev.includes(provider)
-        ? prev.filter((p) => p !== provider)
-        : [...prev, provider];
-      if (next.length > 0 && formErrors.providers) {
+  // Toggle mobile money provider multi-select (providerId UI key)
+  const toggleProvider = (providerId: string) => {
+    if (!activeProviderIds.has(providerId) && !selectedProviderIds.includes(providerId)) {
+      return;
+    }
+
+    setSelectedProviderIds((prev) => {
+      const next = prev.includes(providerId)
+        ? prev.filter((id) => id !== providerId)
+        : [...prev, providerId];
+
+      const nextActiveCount = next.filter((id) => activeProviderIds.has(id)).length;
+      const nextInactiveCount = next.filter((id) => !activeProviderIds.has(id)).length;
+
+      if (nextActiveCount > 0 && nextInactiveCount === 0 && formErrors.providers) {
         setFormErrors((curr) => ({ ...curr, providers: undefined }));
+      } else if (nextActiveCount === 0 && nextInactiveCount === 0) {
+        setFormErrors((curr) => ({
+          ...curr,
+          providers: 'Please select at least one Mobile Money Provider.',
+        }));
       }
       return next;
     });
+  };
+
+  const removeInactiveProvider = (providerId: string) => {
+    setSelectedProviderIds((prev) => prev.filter((id) => id !== providerId));
+    if (formErrors.providers) {
+      setFormErrors((curr) => ({ ...curr, providers: undefined }));
+    }
   };
 
   // Validate form fields
@@ -366,15 +581,32 @@ export default function GetStartedModal({ isOpen, onClose }: ModalProps) {
       errors.businessName = 'Business Name is required.';
     }
 
-    if (email.trim() && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
+    if (!email.trim()) {
+      errors.email = 'Email Address is required.';
+    } else if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
       errors.email = 'Please enter a valid email address.';
     }
 
     if (!phone.trim()) {
       errors.phone = 'Phone Number is required.';
+    } else {
+      try {
+        normalizeZambianPhoneForSubmit(phone);
+      } catch {
+        errors.phone =
+          'Enter a valid Zambian phone number (e.g. +260773797544 or 0773797544).';
+      }
     }
 
-    if (selectedCities.length === 0) {
+    if (!citiesAvailableForSelection) {
+      errors.cities =
+        citiesLoadState === 'empty'
+          ? 'No operating cities are available yet. Please try again later.'
+          : 'Operating cities are unavailable. Please retry loading cities before submitting.';
+    } else if (inactiveSelectedCityIds.length > 0) {
+      errors.cities =
+        'One or more selected cities are no longer available. Please update your selection.';
+    } else if (selectedCityIds.length === 0) {
       errors.cities = 'Please select at least one operating city.';
     }
 
@@ -383,19 +615,30 @@ export default function GetStartedModal({ isOpen, onClose }: ModalProps) {
       errors.numberOfAgents = 'Please enter a valid number of Agents (minimum 1).';
     }
 
-    // Require one complete address for EVERY selected city
+    // Require one complete address for EVERY active selected city
     const cityAddressErrors: Record<string, string> = {};
-    for (const city of selectedCities) {
-      const addr = (cityAddresses[city] || '').trim();
+    for (const cityId of selectedCityIds) {
+      if (!activeCityIds.has(cityId)) continue;
+      const cityLabel = getCityDisplayName(cityId);
+      const addr = (cityAddresses[cityId] || '').trim();
       if (!addr) {
-        cityAddressErrors[city] = `Please enter the business address for ${city}.`;
+        cityAddressErrors[cityId] =
+          `Please enter the business address for ${cityLabel}.`;
       }
     }
     if (Object.keys(cityAddressErrors).length > 0) {
       errors.cityAddresses = cityAddressErrors;
     }
 
-    if (selectedProviders.length === 0) {
+    if (!providersAvailableForSelection) {
+      errors.providers =
+        providersLoadState === 'empty'
+          ? 'No mobile money providers are available yet. Please try again later.'
+          : 'Mobile money providers are unavailable. Please retry loading providers before submitting.';
+    } else if (inactiveSelectedProviderIds.length > 0) {
+      errors.providers =
+        'One or more selected providers are no longer available. Please update your selection.';
+    } else if (activeSelectedProviderIds.length === 0) {
       errors.providers = 'Please select at least one Mobile Money Provider.';
     }
 
@@ -405,10 +648,14 @@ export default function GetStartedModal({ isOpen, onClose }: ModalProps) {
     return !hasTopErrors && !hasCityErrors;
   };
 
-  // Handle Business Owner Sign Up submission
-  const handleSubmitBusinessForm = async (e: FormEvent) => {
-    e.preventDefault();
+  const submitBusinessForm = async (options?: {
+    acknowledgePriorUncertain?: boolean;
+  }) => {
     setSubmitError(null);
+
+    if (isSubmitting || !canSubmitApplication) {
+      return;
+    }
 
     if (!validateForm()) {
       return;
@@ -417,68 +664,62 @@ export default function GetStartedModal({ isOpen, onClose }: ModalProps) {
     setIsSubmitting(true);
 
     try {
-      let submissionSuccess = false;
-
-      // Cleanly structure locations mapping each city to its address
-      const locationsPayload = selectedCities.map((city) => ({
-        city,
-        address: (cityAddresses[city] || '').trim()
+      const cityNames = activeSelectedCityIds.map((cityId) =>
+        getCityDisplayName(cityId)
+      );
+      const locationsPayload = activeSelectedCityIds.map((cityId) => ({
+        city: getCityDisplayName(cityId),
+        address: (cityAddresses[cityId] || '').trim(),
       }));
+      const providerLabels = activeSelectedProviderIds.map((providerId) =>
+        getProviderLabel(providerId)
+      );
 
-      const submissionPayload = {
-        fullName: fullName.trim(),
-        businessName: businessName.trim(),
-        email: email.trim(),
-        phone: phone.trim(),
-        numberOfAgents: parseInt(numberOfAgents, 10),
-        locations: locationsPayload,
-        operatingCities: selectedCities,
-        providers: selectedProviders,
-        message: message.trim(),
-        submittedAt: new Date().toISOString()
-      };
-
-      // Backend submission rule:
-      // If a backend endpoint is configured, submit to it.
-      // If DEV_SIMULATE_BACKEND_SUCCESS is explicitly enabled for testing, simulate success.
-      // Otherwise, adhere strictly to the rule: do not fake a successful submission without a configured backend.
-      if (DEV_SIMULATE_BACKEND_SUCCESS) {
-        await new Promise((resolve) => setTimeout(resolve, 600));
-        submissionSuccess = true;
-      } else if (BUSINESS_SIGNUP_API_ENDPOINT) {
-        const response = await fetch(BUSINESS_SIGNUP_API_ENDPOINT, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(submissionPayload)
-        });
-
-        if (!response.ok) {
-          throw new Error(`Server returned HTTP ${response.status}`);
+      const receipt = await submitBusinessOnboardingApplication(
+        {
+          fullName: fullName.trim(),
+          businessName: businessName.trim(),
+          phone: phone.trim(),
+          numberOfAgents: parseInt(numberOfAgents, 10),
+          operatingCities: cityNames,
+          locations: locationsPayload,
+          providers: providerLabels,
+          email: email.trim(),
+          message: message.trim() || undefined,
+        },
+        {},
+        {
+          acknowledgePriorUncertain: options?.acknowledgePriorUncertain === true,
         }
-        submissionSuccess = true;
-      } else {
-        // Development fallback in code (not visible client-facing text):
-        // No backend endpoint configured yet. Do not fake a successful submission.
-        console.info(
-          '[TellerBud Integration] Business Owner sign up submission payload ready:',
-          submissionPayload,
-          '\nConfigure BUSINESS_SIGNUP_API_ENDPOINT in src/config/site.ts to integrate your live backend endpoint.'
-        );
-        // Throw error to trigger failed submission state without faking success
-        throw new Error('BACKEND_NOT_CONFIGURED');
-      }
+      );
 
-      if (submissionSuccess) {
-        setIsSubmitted(true);
-        setSubmitError(null);
-      }
+      // Success only after Firebase confirms the write receipt (created true|false).
+      setSubmissionReceipt(receipt);
+      setIsSubmitted(true);
+      setSubmitError(null);
+      setNeedsUncertainAck(false);
     } catch (err: unknown) {
       console.error('[TellerBud] Business Owner submission failed:', err);
-      // Keep user's entered form values intact and show standard error message
-      setSubmitError('We couldn’t submit your request. Please try again.');
+      // Keep form entries. Server idempotencyKey + local intent handle retries.
+      if (err instanceof BusinessOnboardingSubmitError) {
+        if (err.kind === 'details_changed_after_uncertain') {
+          setNeedsUncertainAck(true);
+        } else if (err.kind !== 'key_conflict') {
+          setNeedsUncertainAck(false);
+        }
+        setSubmitError(err.message);
+      } else {
+        setNeedsUncertainAck(false);
+        setSubmitError('We couldn’t submit your request. Please try again.');
+      }
     } finally {
       setIsSubmitting(false);
     }
+  };
+
+  const handleSubmitBusinessForm = async (e: FormEvent) => {
+    e.preventDefault();
+    await submitBusinessForm();
   };
 
   if (!isOpen) return null;
@@ -737,8 +978,27 @@ export default function GetStartedModal({ isOpen, onClose }: ModalProps) {
                       Request Received
                     </h3>
                     <p className="text-base sm:text-lg text-[#182026] leading-relaxed font-normal">
-                      Your request has been submitted. Our team will contact you within 48 hours.
+                      Your application has been received and is pending review. Our team
+                      will contact you within 48 hours. This does not mean your business
+                      has been approved.
                     </p>
+                    {submissionReceipt && (
+                      <div className="mt-4 p-3 rounded-xl bg-[#FCFCFB] border border-[#DDE7E7] text-left space-y-1">
+                        <p className="text-[11px] font-bold uppercase tracking-wider text-[#182026]/60">
+                          Application reference
+                        </p>
+                        <p className="text-sm font-semibold text-[#090D10] break-all">
+                          {submissionReceipt.applicationId}
+                        </p>
+                        <p className="text-xs text-[#182026]/65">
+                          Submitted {new Date(submissionReceipt.submittedAt).toLocaleString()} ·{' '}
+                          {submissionReceipt.status}
+                          {!submissionReceipt.created
+                            ? ' · Existing application (retry confirmed)'
+                            : ''}
+                        </p>
+                      </div>
+                    )}
                   </div>
 
                   <div className="pt-2">
@@ -780,13 +1040,31 @@ export default function GetStartedModal({ isOpen, onClose }: ModalProps) {
                       className="mb-6 p-4 rounded-2xl bg-red-50/90 border border-red-200 text-red-800 text-sm flex items-start gap-3 animate-in fade-in duration-150"
                     >
                       <AlertCircle className="w-5 h-5 text-red-600 shrink-0 mt-0.5" />
-                      <div className="flex-1 font-medium">
-                        {submitError}
+                      <div className="flex-1 font-medium space-y-2">
+                        <p>{submitError}</p>
+                        {needsUncertainAck && (
+                          <button
+                            type="button"
+                            disabled={isSubmitting || !canSubmitApplication}
+                            onClick={() => {
+                              void submitBusinessForm({
+                                acknowledgePriorUncertain: true,
+                              });
+                            }}
+                            className="inline-flex items-center px-3 py-1.5 bg-[#008C95] hover:bg-[#005F67] disabled:opacity-60 text-[#FCFCFB] text-xs font-semibold rounded-lg transition-colors cursor-pointer disabled:cursor-not-allowed"
+                          >
+                            I understand — submit as a new application
+                          </button>
+                        )}
                       </div>
                     </div>
                   )}
 
-                  <form onSubmit={handleSubmitBusinessForm} noValidate className="space-y-5">
+                  <form
+                    onSubmit={handleSubmitBusinessForm}
+                    noValidate
+                    className="space-y-5"
+                  >
                     {/* ROW 1: Full Name & Business Name */}
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 sm:gap-5">
                       {/* Full Name */}
@@ -862,7 +1140,7 @@ export default function GetStartedModal({ isOpen, onClose }: ModalProps) {
                           htmlFor="email"
                           className="block text-xs font-bold text-[#090D10] uppercase tracking-wider mb-1.5"
                         >
-                          Email Address (Optional)
+                          Email Address <span className="text-[#008C95]">*</span>
                         </label>
                         <input
                           id="email"
@@ -934,131 +1212,200 @@ export default function GetStartedModal({ isOpen, onClose }: ModalProps) {
                           </label>
                         </div>
 
-                        {/* Interactive Trigger Button */}
-                        <div
-                          role="combobox"
-                          aria-expanded={isCityDropdownOpen}
-                          aria-haspopup="listbox"
-                          aria-labelledby="cities-label"
-                          tabIndex={0}
-                          onClick={() => setIsCityDropdownOpen((prev) => !prev)}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter' || e.key === ' ') {
-                              e.preventDefault();
-                              setIsCityDropdownOpen((prev) => !prev);
-                            }
-                          }}
-                          className={`min-h-[44px] w-full px-3 py-2 bg-[#FFFFFF] rounded-xl border cursor-pointer flex flex-wrap items-center gap-1.5 transition-all ${
-                            formErrors.cities
-                              ? 'border-red-500 focus:ring-red-200'
-                              : isCityDropdownOpen
-                              ? 'border-[#008C95] ring-2 ring-[#008C95]/20'
-                              : 'border-[#DDE7E7] hover:border-[#008C95]/50'
-                          } focus:outline-none focus:ring-2 focus:ring-[#008C95]/20`}
-                        >
-                          {selectedCities.length === 0 ? (
-                            <span className="text-sm text-[#182026]/40 px-1 py-0.5 select-none">
-                              Select operating cities...
-                            </span>
-                          ) : (
-                            selectedCities.map((city) => (
-                              <span
-                                key={city}
-                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#DFF4F3] border border-[#008C95]/30 text-xs font-medium text-[#005F67]"
-                              >
-                                <span>{city}</span>
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    removeCity(city);
-                                  }}
-                                  className="p-0.5 hover:bg-[#008C95]/20 text-[#005F67] hover:text-[#00383D] rounded-full transition-colors cursor-pointer focus:outline-none"
-                                  aria-label={`Remove ${city}`}
-                                >
-                                  <X className="w-3 h-3 stroke-[2.5]" />
-                                </button>
-                              </span>
-                            ))
-                          )}
-                          <div className="ml-auto pl-1 self-center text-[#182026]/40">
-                            <ChevronDown
-                              className={`w-4 h-4 transition-transform ${
-                                isCityDropdownOpen ? 'rotate-180 text-[#008C95]' : ''
-                              }`}
-                            />
+                        {(citiesLoadState === 'loading' || citiesLoadState === 'idle') && (
+                          <div
+                            className="min-h-[44px] w-full px-3 py-2.5 bg-[#FFFFFF] rounded-xl border border-[#DDE7E7] flex items-center gap-2 text-sm text-[#182026]/70"
+                            role="status"
+                            aria-live="polite"
+                          >
+                            <Loader2 className="w-4 h-4 animate-spin text-[#008C95] shrink-0" />
+                            <span>Loading operating cities...</span>
                           </div>
-                        </div>
+                        )}
 
-                        {/* Dropdown Menu */}
-                        {isCityDropdownOpen && (
-                          <div className="absolute left-0 right-0 z-30 mt-1.5 bg-[#FFFFFF] border border-[#DDE7E7] rounded-2xl shadow-xl p-2.5 space-y-2 animate-in fade-in zoom-in-95 duration-150">
-                            {/* Search Box */}
-                            <div className="relative">
-                              <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-[#182026]/40" />
-                              <input
-                                type="text"
-                                value={citySearchQuery}
-                                onChange={(e) => setCitySearchQuery(e.target.value)}
-                                placeholder="Search Zambian cities..."
-                                autoFocus
-                                className="w-full pl-9 pr-3 py-2 bg-[#FCFCFB] border border-[#DDE7E7] rounded-xl text-xs sm:text-sm text-[#090D10] placeholder-[#182026]/40 focus:outline-none focus:border-[#008C95] focus:ring-1 focus:ring-[#008C95]"
-                                onKeyDown={(e) => {
-                                  if (e.key === 'Enter') {
-                                    e.preventDefault();
-                                    if (filteredCities.length > 0) {
-                                      toggleCity(filteredCities[0]);
-                                    } else if (citySearchQuery.trim()) {
-                                      addCustomCity();
-                                    }
-                                  }
-                                }}
-                              />
+                        {citiesLoadState === 'error' && (
+                          <div
+                            role="alert"
+                            className="min-h-[44px] w-full px-3 py-3 bg-red-50/90 rounded-xl border border-red-200 space-y-2"
+                          >
+                            <p className="text-sm text-red-800 font-medium">
+                              {citiesLoadError ||
+                                'We couldn’t load operating cities. Please try again.'}
+                            </p>
+                            <button
+                              type="button"
+                              onClick={() => void loadOperatingCities()}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#008C95] hover:bg-[#005F67] text-[#FCFCFB] text-xs font-semibold rounded-lg transition-colors cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[#008C95]"
+                            >
+                              Retry
+                            </button>
+                          </div>
+                        )}
+
+                        {citiesLoadState === 'empty' && (
+                          <div
+                            role="status"
+                            className="min-h-[44px] w-full px-3 py-3 bg-[#FCFCFB] rounded-xl border border-dashed border-[#DDE7E7] space-y-2"
+                          >
+                            <p className="text-sm text-[#182026]/75">
+                              No operating cities are configured yet. Business applications
+                              cannot be submitted until at least one active city is available.
+                            </p>
+                            <button
+                              type="button"
+                              onClick={() => void loadOperatingCities()}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-[#008C95]/40 text-[#005F67] hover:bg-[#DFF4F3] text-xs font-semibold rounded-lg transition-colors cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[#008C95]"
+                            >
+                              Refresh cities
+                            </button>
+                          </div>
+                        )}
+
+                        {citiesLoadState === 'ready' && (
+                          <>
+                            {inactiveSelectedCityIds.length > 0 && (
+                              <div
+                                role="alert"
+                                className="mb-2 p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs sm:text-sm"
+                              >
+                                One or more selected cities are no longer available. Please
+                                remove them from your selection to continue. The rest of your
+                                form entries are unchanged.
+                              </div>
+                            )}
+
+                            {/* Interactive Trigger Button */}
+                            <div
+                              role="combobox"
+                              aria-expanded={isCityDropdownOpen}
+                              aria-haspopup="listbox"
+                              aria-labelledby="cities-label"
+                              tabIndex={0}
+                              onClick={() => setIsCityDropdownOpen((prev) => !prev)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' || e.key === ' ') {
+                                  e.preventDefault();
+                                  setIsCityDropdownOpen((prev) => !prev);
+                                }
+                              }}
+                              className={`min-h-[44px] w-full px-3 py-2 bg-[#FFFFFF] rounded-xl border cursor-pointer flex flex-wrap items-center gap-1.5 transition-all ${
+                                formErrors.cities
+                                  ? 'border-red-500 focus:ring-red-200'
+                                  : isCityDropdownOpen
+                                  ? 'border-[#008C95] ring-2 ring-[#008C95]/20'
+                                  : 'border-[#DDE7E7] hover:border-[#008C95]/50'
+                              } focus:outline-none focus:ring-2 focus:ring-[#008C95]/20`}
+                            >
+                              {selectedCityIds.length === 0 ? (
+                                <span className="text-sm text-[#182026]/40 px-1 py-0.5 select-none">
+                                  Select operating cities...
+                                </span>
+                              ) : (
+                                selectedCityIds.map((cityId) => {
+                                  const cityLabel = getCityDisplayName(cityId);
+                                  const isInactive = !activeCityIds.has(cityId);
+                                  return (
+                                    <span
+                                      key={cityId}
+                                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-xs font-medium ${
+                                        isInactive
+                                          ? 'bg-amber-50 border-amber-300 text-amber-900'
+                                          : 'bg-[#DFF4F3] border-[#008C95]/30 text-[#005F67]'
+                                      }`}
+                                    >
+                                      <span>
+                                        {cityLabel}
+                                        {isInactive ? ' (unavailable)' : ''}
+                                      </span>
+                                      <button
+                                        type="button"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          removeCity(cityId);
+                                        }}
+                                        className="p-0.5 hover:bg-black/10 rounded-full transition-colors cursor-pointer focus:outline-none"
+                                        aria-label={`Remove ${cityLabel}`}
+                                      >
+                                        <X className="w-3 h-3 stroke-[2.5]" />
+                                      </button>
+                                    </span>
+                                  );
+                                })
+                              )}
+                              <div className="ml-auto pl-1 self-center text-[#182026]/40">
+                                <ChevronDown
+                                  className={`w-4 h-4 transition-transform ${
+                                    isCityDropdownOpen ? 'rotate-180 text-[#008C95]' : ''
+                                  }`}
+                                />
+                              </div>
                             </div>
 
-                            {/* City Checkbox List */}
-                            <div className="max-h-48 overflow-y-auto space-y-1 pr-1">
-                              {filteredCities.map((city) => {
-                                const isChecked = selectedCities.includes(city);
-                                return (
-                                  <label
-                                    key={city}
-                                    className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-xs sm:text-sm cursor-pointer transition-colors ${
-                                      isChecked
-                                        ? 'bg-[#DFF4F3]/80 text-[#005F67] font-semibold'
-                                        : 'hover:bg-[#FCFCFB] text-[#182026]'
-                                    }`}
-                                  >
-                                    <span>{city}</span>
-                                    <input
-                                      type="checkbox"
-                                      checked={isChecked}
-                                      onChange={() => toggleCity(city)}
-                                      className="w-4 h-4 rounded border-[#DDE7E7] text-[#008C95] focus:ring-[#008C95] cursor-pointer accent-[#008C95]"
-                                    />
-                                  </label>
-                                );
-                              })}
+                            {/* Dropdown Menu */}
+                            {isCityDropdownOpen && (
+                              <div className="absolute left-0 right-0 z-30 mt-1.5 bg-[#FFFFFF] border border-[#DDE7E7] rounded-2xl shadow-xl p-2.5 space-y-2 animate-in fade-in zoom-in-95 duration-150">
+                                <div className="relative">
+                                  <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-[#182026]/40" />
+                                  <input
+                                    type="text"
+                                    value={citySearchQuery}
+                                    onChange={(e) => setCitySearchQuery(e.target.value)}
+                                    placeholder="Search operating cities..."
+                                    autoFocus
+                                    className="w-full pl-9 pr-3 py-2 bg-[#FCFCFB] border border-[#DDE7E7] rounded-xl text-xs sm:text-sm text-[#090D10] placeholder-[#182026]/40 focus:outline-none focus:border-[#008C95] focus:ring-1 focus:ring-[#008C95]"
+                                    onKeyDown={(e) => {
+                                      if (e.key === 'Enter') {
+                                        e.preventDefault();
+                                        if (filteredCities.length > 0) {
+                                          toggleCity(filteredCities[0].cityId);
+                                        }
+                                      }
+                                    }}
+                                  />
+                                </div>
 
-                              {filteredCities.length === 0 && (
-                                <div className="py-2 px-3 text-center space-y-2">
-                                  <p className="text-xs text-[#182026]/60">
-                                    No default city found matching &ldquo;{citySearchQuery}&rdquo;.
-                                  </p>
-                                  {citySearchQuery.trim() && !isExactMatch && (
-                                    <button
-                                      type="button"
-                                      onClick={addCustomCity}
-                                      className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#008C95] hover:bg-[#005F67] text-[#FCFCFB] text-xs font-semibold rounded-lg transition-colors cursor-pointer"
-                                    >
-                                      <Plus className="w-3.5 h-3.5" />
-                                      <span>Add &ldquo;{citySearchQuery.trim()}&rdquo;</span>
-                                    </button>
+                                <div className="max-h-48 overflow-y-auto space-y-1 pr-1">
+                                  {filteredCities.map((city) => {
+                                    const isChecked = selectedCityIds.includes(city.cityId);
+                                    return (
+                                      <label
+                                        key={city.cityId}
+                                        className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-xs sm:text-sm cursor-pointer transition-colors ${
+                                          isChecked
+                                            ? 'bg-[#DFF4F3]/80 text-[#005F67] font-semibold'
+                                            : 'hover:bg-[#FCFCFB] text-[#182026]'
+                                        }`}
+                                      >
+                                        <span className="flex flex-col items-start min-w-0 pr-2">
+                                          <span>{city.cityName}</span>
+                                          {city.province ? (
+                                            <span className="text-[10px] font-normal text-[#182026]/55">
+                                              {city.province}
+                                            </span>
+                                          ) : null}
+                                        </span>
+                                        <input
+                                          type="checkbox"
+                                          checked={isChecked}
+                                          onChange={() => toggleCity(city.cityId)}
+                                          className="w-4 h-4 rounded border-[#DDE7E7] text-[#008C95] focus:ring-[#008C95] cursor-pointer accent-[#008C95] shrink-0"
+                                        />
+                                      </label>
+                                    );
+                                  })}
+
+                                  {filteredCities.length === 0 && (
+                                    <div className="py-2 px-3 text-center">
+                                      <p className="text-xs text-[#182026]/60">
+                                        No operating city matches &ldquo;{citySearchQuery}
+                                        &rdquo;.
+                                      </p>
+                                    </div>
                                   )}
                                 </div>
-                              )}
-                            </div>
-                          </div>
+                              </div>
+                            )}
+                          </>
                         )}
 
                         {formErrors.cities && (
@@ -1137,69 +1484,82 @@ export default function GetStartedModal({ isOpen, onClose }: ModalProps) {
                           <label className="block text-xs font-bold text-[#090D10] uppercase tracking-wider">
                             Business Locations <span className="text-[#008C95]">*</span>
                           </label>
-                          {selectedCities.length > 0 && (
+                          {activeSelectedCityIds.length > 0 && (
                             <span className="text-[11px] text-[#008C95] font-semibold bg-[#DFF4F3] px-2 py-0.5 rounded-full">
-                              {selectedCities.length} {selectedCities.length === 1 ? 'City' : 'Cities'} Selected
+                              {activeSelectedCityIds.length}{' '}
+                              {activeSelectedCityIds.length === 1 ? 'City' : 'Cities'} Selected
                             </span>
                           )}
                         </div>
                       </div>
 
-                      {/* City-Specific Address Fields */}
-                      {selectedCities.length === 0 ? (
+                      {/* City-Specific Address Fields (active selections only) */}
+                      {activeSelectedCityIds.length === 0 ? (
                         <div className="p-4 rounded-xl bg-[#FCFCFB] border border-dashed border-[#DDE7E7] text-center text-xs text-[#182026]/60">
                           Please select one or more operating cities above to provide business addresses.
                         </div>
                       ) : (
                         <div className="space-y-4">
-                          {selectedCities.map((city) => (
-                            <div
-                              key={city}
-                              className="pt-3.5 first:pt-1 border-t first:border-t-0 border-[#DDE7E7]/80 space-y-2"
-                            >
-                              <div className="flex items-center justify-between">
-                                <label
-                                  htmlFor={`address-${city}`}
-                                  className="block text-xs font-bold text-[#090D10] uppercase tracking-wider"
-                                >
-                                  Business Address — {city} <span className="text-[#008C95]">*</span>
-                                </label>
-                                <span className="text-[11px] font-semibold text-[#005F67] bg-[#DFF4F3] px-2 py-0.5 rounded-md">
-                                  {city}
-                                </span>
+                          {activeSelectedCityIds.map((cityId) => {
+                            const cityLabel = getCityDisplayName(cityId);
+                            return (
+                              <div
+                                key={cityId}
+                                className="pt-3.5 first:pt-1 border-t first:border-t-0 border-[#DDE7E7]/80 space-y-2"
+                              >
+                                <div className="flex items-center justify-between">
+                                  <label
+                                    htmlFor={`address-${cityId}`}
+                                    className="block text-xs font-bold text-[#090D10] uppercase tracking-wider"
+                                  >
+                                    Business Address — {cityLabel}{' '}
+                                    <span className="text-[#008C95]">*</span>
+                                  </label>
+                                  <span className="text-[11px] font-semibold text-[#005F67] bg-[#DFF4F3] px-2 py-0.5 rounded-md">
+                                    {cityLabel}
+                                  </span>
+                                </div>
+                                <textarea
+                                  id={`address-${cityId}`}
+                                  rows={2}
+                                  value={cityAddresses[cityId] || ''}
+                                  onChange={(e) => {
+                                    const val = e.target.value;
+                                    setCityAddresses((prev) => ({
+                                      ...prev,
+                                      [cityId]: val,
+                                    }));
+                                    if (formErrors.cityAddresses?.[cityId]) {
+                                      setFormErrors((prev) => {
+                                        const nextCityErrors = {
+                                          ...prev.cityAddresses,
+                                        };
+                                        delete nextCityErrors[cityId];
+                                        return {
+                                          ...prev,
+                                          cityAddresses:
+                                            Object.keys(nextCityErrors).length > 0
+                                              ? nextCityErrors
+                                              : undefined,
+                                        };
+                                      });
+                                    }
+                                  }}
+                                  placeholder={`Plot / Building, Street / Road, Area, ${cityLabel}`}
+                                  className={`w-full px-4 py-2.5 bg-[#FFFFFF] rounded-xl border ${
+                                    formErrors.cityAddresses?.[cityId]
+                                      ? 'border-red-500 focus:border-red-500 focus:ring-red-200'
+                                      : 'border-[#DDE7E7] focus:border-[#008C95] focus:ring-[#008C95]/20'
+                                  } text-sm text-[#090D10] placeholder-[#182026]/40 focus:outline-none focus:ring-2 transition-all resize-y`}
+                                />
+                                {formErrors.cityAddresses?.[cityId] && (
+                                  <p className="text-xs text-red-600 font-medium">
+                                    {formErrors.cityAddresses[cityId]}
+                                  </p>
+                                )}
                               </div>
-                              <textarea
-                                id={`address-${city}`}
-                                rows={2}
-                                value={cityAddresses[city] || ''}
-                                onChange={(e) => {
-                                  const val = e.target.value;
-                                  setCityAddresses((prev) => ({ ...prev, [city]: val }));
-                                  if (formErrors.cityAddresses?.[city]) {
-                                    setFormErrors((prev) => {
-                                      const nextCityErrors = { ...prev.cityAddresses };
-                                      delete nextCityErrors[city];
-                                      return {
-                                        ...prev,
-                                        cityAddresses: Object.keys(nextCityErrors).length > 0 ? nextCityErrors : undefined
-                                      };
-                                    });
-                                  }
-                                }}
-                                placeholder={`Plot / Building, Street / Road, Area, ${city}`}
-                                className={`w-full px-4 py-2.5 bg-[#FFFFFF] rounded-xl border ${
-                                  formErrors.cityAddresses?.[city]
-                                    ? 'border-red-500 focus:border-red-500 focus:ring-red-200'
-                                    : 'border-[#DDE7E7] focus:border-[#008C95] focus:ring-[#008C95]/20'
-                                } text-sm text-[#090D10] placeholder-[#182026]/40 focus:outline-none focus:ring-2 transition-all resize-y`}
-                              />
-                              {formErrors.cityAddresses?.[city] && (
-                                <p className="text-xs text-red-600 font-medium">
-                                  {formErrors.cityAddresses[city]}
-                                </p>
-                              )}
-                            </div>
-                          ))}
+                            );
+                          })}
                         </div>
                       )}
                     </div>
@@ -1212,34 +1572,127 @@ export default function GetStartedModal({ isOpen, onClose }: ModalProps) {
                         </label>
                       </div>
 
-                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 pt-1">
-                        {MOBILE_MONEY_PROVIDERS.map((provider) => {
-                          const isSelected = selectedProviders.includes(provider);
-                          return (
-                            <button
-                              key={provider}
-                              type="button"
-                              onClick={() => toggleProvider(provider)}
-                              className={`min-h-[44px] px-3.5 py-2.5 rounded-xl text-sm font-medium border text-left flex items-center justify-between gap-2 transition-all cursor-pointer ${
-                                isSelected
-                                  ? 'bg-[#DFF4F3] border-[#008C95] text-[#005F67] font-semibold shadow-2xs'
-                                  : 'bg-[#FFFFFF] border-[#DDE7E7] text-[#182026]/80 hover:border-[#008C95]/40 hover:bg-[#FCFCFB]'
-                              } focus:outline-none focus-visible:ring-2 focus-visible:ring-[#008C95]`}
+                      {(providersLoadState === 'loading' ||
+                        providersLoadState === 'idle') && (
+                        <div
+                          className="min-h-[44px] w-full px-3 py-2.5 bg-[#FFFFFF] rounded-xl border border-[#DDE7E7] flex items-center gap-2 text-sm text-[#182026]/70"
+                          role="status"
+                          aria-live="polite"
+                        >
+                          <Loader2 className="w-4 h-4 animate-spin text-[#008C95] shrink-0" />
+                          <span>Loading mobile money providers...</span>
+                        </div>
+                      )}
+
+                      {providersLoadState === 'error' && (
+                        <div
+                          role="alert"
+                          className="min-h-[44px] w-full px-3 py-3 bg-red-50/90 rounded-xl border border-red-200 space-y-2"
+                        >
+                          <p className="text-sm text-red-800 font-medium">
+                            {providersLoadError ||
+                              'We couldn’t load mobile money providers. Please try again.'}
+                          </p>
+                          <button
+                            type="button"
+                            onClick={() => void loadOnboardingProviders()}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#008C95] hover:bg-[#005F67] text-[#FCFCFB] text-xs font-semibold rounded-lg transition-colors cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[#008C95]"
+                          >
+                            Retry
+                          </button>
+                        </div>
+                      )}
+
+                      {providersLoadState === 'empty' && (
+                        <div
+                          role="status"
+                          className="min-h-[44px] w-full px-3 py-3 bg-[#FCFCFB] rounded-xl border border-dashed border-[#DDE7E7] space-y-2"
+                        >
+                          <p className="text-sm text-[#182026]/75">
+                            No mobile money providers are configured yet. Business
+                            applications cannot be submitted until at least one provider is
+                            available.
+                          </p>
+                          <button
+                            type="button"
+                            onClick={() => void loadOnboardingProviders()}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-[#008C95]/40 text-[#005F67] hover:bg-[#DFF4F3] text-xs font-semibold rounded-lg transition-colors cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[#008C95]"
+                          >
+                            Refresh providers
+                          </button>
+                        </div>
+                      )}
+
+                      {providersLoadState === 'ready' && (
+                        <>
+                          {inactiveSelectedProviderIds.length > 0 && (
+                            <div
+                              role="alert"
+                              className="mb-2.5 p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs sm:text-sm space-y-2"
                             >
-                              <span>{provider}</span>
-                              <div
-                                className={`w-4 h-4 rounded flex items-center justify-center border transition-colors ${
-                                  isSelected
-                                    ? 'bg-[#008C95] border-[#008C95] text-white'
-                                    : 'border-[#DDE7E7] bg-white'
-                                }`}
-                              >
-                                {isSelected && <Check className="w-3 h-3 stroke-[3]" />}
+                              <p>
+                                One or more selected providers are no longer available.
+                                Please remove them to continue. The rest of your form
+                                entries are unchanged.
+                              </p>
+                              <div className="flex flex-wrap gap-1.5">
+                                {inactiveSelectedProviderIds.map((providerId) => {
+                                  const label = getProviderLabel(providerId);
+                                  return (
+                                    <span
+                                      key={providerId}
+                                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-100 border border-amber-300 text-xs font-medium"
+                                    >
+                                      <span>{label} (unavailable)</span>
+                                      <button
+                                        type="button"
+                                        onClick={() => removeInactiveProvider(providerId)}
+                                        className="p-0.5 hover:bg-black/10 rounded-full transition-colors cursor-pointer focus:outline-none"
+                                        aria-label={`Remove ${label}`}
+                                      >
+                                        <X className="w-3 h-3 stroke-[2.5]" />
+                                      </button>
+                                    </span>
+                                  );
+                                })}
                               </div>
-                            </button>
-                          );
-                        })}
-                      </div>
+                            </div>
+                          )}
+
+                          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 pt-1">
+                            {onboardingProvidersList.map((provider) => {
+                              const isSelected = selectedProviderIds.includes(
+                                provider.providerId
+                              );
+                              return (
+                                <button
+                                  key={provider.providerId}
+                                  type="button"
+                                  onClick={() => toggleProvider(provider.providerId)}
+                                  className={`min-h-[44px] px-3.5 py-2.5 rounded-xl text-sm font-medium border text-left flex items-center justify-between gap-2 transition-all cursor-pointer ${
+                                    isSelected
+                                      ? 'bg-[#DFF4F3] border-[#008C95] text-[#005F67] font-semibold shadow-2xs'
+                                      : 'bg-[#FFFFFF] border-[#DDE7E7] text-[#182026]/80 hover:border-[#008C95]/40 hover:bg-[#FCFCFB]'
+                                  } focus:outline-none focus-visible:ring-2 focus-visible:ring-[#008C95]`}
+                                >
+                                  <span>{provider.label}</span>
+                                  <div
+                                    className={`w-4 h-4 rounded flex items-center justify-center border transition-colors ${
+                                      isSelected
+                                        ? 'bg-[#008C95] border-[#008C95] text-white'
+                                        : 'border-[#DDE7E7] bg-white'
+                                    }`}
+                                  >
+                                    {isSelected && (
+                                      <Check className="w-3 h-3 stroke-[3]" />
+                                    )}
+                                  </div>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </>
+                      )}
 
                       {formErrors.providers && (
                         <p className="text-xs text-red-600 mt-1.5 font-medium">
@@ -1270,7 +1723,7 @@ export default function GetStartedModal({ isOpen, onClose }: ModalProps) {
                     <div className="pt-2">
                       <button
                         type="submit"
-                        disabled={isSubmitting}
+                        disabled={isSubmitting || !canSubmitApplication}
                         className="w-full sm:w-auto min-h-[44px] px-8 py-3.5 bg-[#008C95] hover:bg-[#005F67] active:bg-[#00484E] text-[#FCFCFB] text-base font-semibold rounded-full transition-all shadow-md shadow-[#008C95]/20 hover:shadow-lg hover:shadow-[#008C95]/30 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed flex items-center justify-center gap-2.5 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#008C95] focus-visible:ring-offset-2"
                       >
                         {isSubmitting ? (
@@ -1285,6 +1738,31 @@ export default function GetStartedModal({ isOpen, onClose }: ModalProps) {
                           </>
                         )}
                       </button>
+                      {!canSubmitApplication && !isSubmitting && (
+                        <p className="text-xs text-[#182026]/65 mt-2">
+                          {!canSubmitWithCities
+                            ? citiesLoadState === 'empty'
+                              ? 'Submission is disabled until operating cities are configured.'
+                              : citiesLoadState === 'error' ||
+                                  citiesLoadState === 'loading' ||
+                                  citiesLoadState === 'idle'
+                                ? 'Submission is disabled until operating cities can be loaded.'
+                                : inactiveSelectedCityIds.length > 0
+                                  ? 'Submission is disabled until unavailable cities are removed from your selection.'
+                                  : null
+                            : providersLoadState === 'empty'
+                              ? 'Submission is disabled until mobile money providers are configured.'
+                              : providersLoadState === 'error' ||
+                                  providersLoadState === 'loading' ||
+                                  providersLoadState === 'idle'
+                                ? 'Submission is disabled until mobile money providers can be loaded.'
+                                : inactiveSelectedProviderIds.length > 0
+                                  ? 'Submission is disabled until unavailable providers are removed from your selection.'
+                                  : activeSelectedProviderIds.length === 0
+                                    ? 'Select at least one mobile money provider to submit.'
+                                    : null}
+                        </p>
+                      )}
                     </div>
                   </form>
                 </div>
